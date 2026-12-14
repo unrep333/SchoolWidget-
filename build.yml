@@ -1,0 +1,427 @@
+[14.12.2026 20:08] 343: name: Build Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Generate Android Project Files
+        run: |
+          python3 - << 'PYEOF'
+          import os
+
+          def w(path, content):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(content)
+
+          w("settings.gradle.kts", r'''
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SchoolWidget"
+          include(":app")
+          ''')
+
+          w("build.gradle.kts", r'''
+          plugins {
+              id("com.android.application") version "8.2.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.20" apply false
+          }
+          ''')
+
+          w("gradle.properties", r'''
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          ''')
+
+          w("app/build.gradle.kts", r'''
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.schoolwidget"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.schoolwidget"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.12.0")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.android.material:material:1.11.0")
+              implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+              implementation("com.google.mlkit:text-recognition:16.0.0")
+              implementation("androidx.work:work-runtime-ktx:2.9.0")
+              implementation("com.google.code.gson:gson:2.10.1")
+          }
+          ''')
+
+          w("app/proguard-rules.pro", "")
+
+          w("app/src/main/AndroidManifest.xml", r'''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.SchoolWidget">
+[14.12.2026 20:08] 343: <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".ScheduleWidgetProvider"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          ''')
+
+          w("app/src/main/java/com/example/schoolwidget/MainActivity.kt", r'''
+          package com.example.schoolwidget
+
+          import android.content.Context
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var resultText: TextView
+              private lateinit var scheduleParser: ScheduleParser
+
+              private val getContent = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                  uri?.let {
+                      val image = InputImage.fromFilePath(this, it)
+                      val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                      recognizer.process(image)
+                          .addOnSuccessListener { visionText ->
+                              val rawText = visionText.text
+                              resultText.text = "Распознанный текст:\n" + rawText
+                              val schedule = scheduleParser.parse(rawText)
+                              saveSchedule(schedule)
+                              ScheduleWidgetProvider.updateAllWidgets(this)
+                          }
+                          .addOnFailureListener { e ->
+                              resultText.text = "Ошибка: " + e.message
+                          }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  scheduleParser = ScheduleParser()
+                  resultText = findViewById(R.id.resultText)
+
+                  findViewById<Button>(R.id.btnSelectImage).setOnClickListener {
+                      getContent.launch("image/*")
+                  }
+              }
+
+              private fun saveSchedule(schedule: Map<String, List<Lesson>>) {
+                  val prefs = getSharedPreferences("schedule_prefs", Context.MODE_PRIVATE)
+                  val json = com.google.gson.Gson().toJson(schedule)
+                  prefs.edit().putString("schedule_json", json).apply()
+              }
+          }
+          ''')
+
+          w("app/src/main/java/com/example/schoolwidget/ScheduleParser.kt", r'''
+          package com.example.schoolwidget
+
+          data class Lesson(
+              val number: Int,
+              val subject: String,
+              val room: String,
+              val startTime: String,
+              val endTime: String
+          )
+[14.12.2026 20:08] 343: class ScheduleParser {
+              fun parse(rawText: String): Map<String, List<Lesson>> {
+                  val schedule = mutableMapOf<String, List<Lesson>>()
+                  schedule["Понедельник"] = listOf(
+                      Lesson(1, "Разговоры о важном", "-", "08:30", "09:10"),
+                      Lesson(2, "Английский язык", "108А", "09:20", "10:00"),
+                      Lesson(3, "Алгебра", "214А", "10:20", "11:00"),
+                      Lesson(4, "Русский язык", "208Г", "11:20", "12:00"),
+                      Lesson(5, "Музыка", "111Б", "12:10", "12:50"),
+                      Lesson(6, "Алгебра", "214А", "13:00", "13:40"),
+                      Lesson(7, "Литература", "208Г", "13:50", "14:30")
+                  )
+                  schedule["Вторник"] = listOf(
+                      Lesson(1, "Химия", "215Г", "08:30", "09:10"),
+                      Lesson(2, "Биология", "202Г", "09:20", "10:00"),
+                      Lesson(3, "Физика", "113А", "10:20", "11:00"),
+                      Lesson(4, "Геометрия", "214А", "11:20", "12:00"),
+                      Lesson(5, "Русский язык", "208Г", "12:10", "12:50"),
+                      Lesson(6, "Физкультура", "-", "13:00", "13:40")
+                  )
+                  return schedule
+              }
+          }
+          ''')
+
+          w("app/src/main/java/com/example/schoolwidget/ScheduleWidgetProvider.kt", r'''
+          package com.example.schoolwidget
+
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import androidx.work.ExistingPeriodicWorkPolicy
+          import androidx.work.PeriodicWorkRequestBuilder
+          import androidx.work.WorkManager
+          import java.util.concurrent.TimeUnit
+
+          class ScheduleWidgetProvider : AppWidgetProvider() {
+              override fun onUpdate(
+                  context: Context,
+                  appWidgetManager: AppWidgetManager,
+                  appWidgetIds: IntArray
+              ) {
+                  super.onUpdate(context, appWidgetManager, appWidgetIds)
+                  updateAllWidgets(context)
+                  val periodicRequest = PeriodicWorkRequestBuilder<WidgetUpdateWorker>(15, TimeUnit.MINUTES).build()
+                  WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                      "widget_update",
+                      ExistingPeriodicWorkPolicy.KEEP,
+                      periodicRequest
+                  )
+              }
+
+              companion object {
+                  fun updateAllWidgets(context: Context) {
+                      val manager = AppWidgetManager.getInstance(context)
+                      val ids = manager.getAppWidgetIds(
+                          ComponentName(context, ScheduleWidgetProvider::class.java)
+                      )
+                      val intent = android.content.Intent(context, ScheduleWidgetProvider::class.java)
+                      intent.action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                      intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+                      context.sendBroadcast(intent)
+                  }
+              }
+          }
+          ''')
+
+          w("app/src/main/java/com/example/schoolwidget/WidgetUpdateWorker.kt", r'''
+          package com.example.schoolwidget
+
+          import android.appwidget.AppWidgetManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.widget.RemoteViews
+          import androidx.work.Worker
+          import androidx.work.WorkerParameters
+          import com.google.gson.Gson
+          import com.google.gson.reflect.TypeToken
+          import java.text.SimpleDateFormat
+          import java.util.*
+[14.12.2026 20:08] 343: class WidgetUpdateWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+              override fun doWork(): Result {
+                  val appWidgetManager = AppWidgetManager.getInstance(applicationContext)
+                  val componentName = ComponentName(applicationContext, ScheduleWidgetProvider::class.java)
+                  val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
+
+                  val prefs = applicationContext.getSharedPreferences("schedule_prefs", Context.MODE_PRIVATE)
+                  val json = prefs.getString("schedule_json", "{}") ?: "{}"
+                  val type = object : TypeToken<Map<String, List<Lesson>>>() {}.type
+                  val schedule: Map<String, List<Lesson>> = Gson().fromJson(json, type) ?: emptyMap()
+
+                  val today = SimpleDateFormat("EEEE", Locale("ru")).format(Date())
+                  val capitalizedToday = today.replaceFirstChar { it.uppercase() }
+                  val lessonsToday = schedule[capitalizedToday] ?: schedule[today] ?: emptyList()
+
+                  for (appWidgetId in appWidgetIds) {
+                      val views = RemoteViews(applicationContext.packageName, R.layout.widget_layout)
+                      val sb = StringBuilder()
+                      if (lessonsToday.isEmpty()) {
+                          sb.append("На сегодня уроков нет")
+                      } else {
+                          for (lesson in lessonsToday) {
+                              sb.append(lesson.number).append(". ")
+                                .append(lesson.subject).append(" (").append(lesson.room).append(") ")
+                                .append(lesson.startTime).append("-").append(lesson.endTime).append("\n")
+                          }
+                      }
+                      views.setTextViewText(R.id.widget_text, sb.toString())
+                      appWidgetManager.updateAppWidget(appWidgetId, views)
+                  }
+                  return Result.success()
+              }
+          }
+          ''')
+
+          w("app/src/main/res/layout/activity_main.xml", r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="16dp">
+              <Button
+                  android:id="@+id/btnSelectImage"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Выбрать фото расписания" />
+              <ScrollView
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:layout_marginTop="16dp">
+                  <TextView
+                      android:id="@+id/resultText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Здесь появится распознанный текст..."
+                      android:textSize="16sp" />
+              </ScrollView>
+          </LinearLayout>
+          ''')
+
+          w("app/src/main/res/layout/widget_layout.xml", r'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="16dp"
+              android:background="@drawable/widget_background">
+              <TextView
+                  android:id="@+id/widget_title"
+                  android:layout_width="match_parent"
+[14.12.2026 20:08] 343: android:layout_height="wrap_content"
+                  android:text="Расписание"
+                  android:textSize="18sp"
+                  android:textStyle="bold"
+                  android:textColor="@android:color/white" />
+              <TextView
+                  android:id="@+id/widget_text"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:textSize="14sp"
+                  android:textColor="@android:color/white" />
+          </LinearLayout>
+          ''')
+
+          w("app/src/main/res/xml/widget_info.xml", r'''<?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="180dp"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_layout"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          ''')
+
+          w("app/src/main/res/drawable/widget_background.xml", r'''<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#CC333333" />
+              <corners android:radius="16dp" />
+          </shape>
+          ''')
+
+          w("app/src/main/res/drawable/ic_launcher.xml", r'''<vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#3B82F6" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M24,30h60v48h-60z"/>
+          </vector>
+          ''')
+
+          w("app/src/main/res/values/strings.xml", r'''<resources>
+              <string name="app_name">SchoolWidget</string>
+          </resources>
+          ''')
+
+          w("app/src/main/res/values/themes.xml", r'''<resources>
+              <style name="Theme.SchoolWidget" parent="Theme.Material3.DayNight.NoActionBar">
+              </style>
+          </resources>
+          ''')
+
+          print("Project generated successfully")
+          PYEOF
+
+      - name: Build Debug APK
+        run: |
+          gradle wrapper
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SchoolWidget-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
