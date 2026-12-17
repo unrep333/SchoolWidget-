@@ -1,0 +1,276 @@
+name: Build APK Gemini
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+      - name: Generate Project
+        run: |
+          rm -rf app/src/main/java/com/example/schoolwidget
+          mkdir -p app/src/main/java/com/example/schoolwidget app/src/main/res/layout app/src/main/res/xml app/src/main/res/drawable app/src/main/res/values
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "SchoolWidget"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.2.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.20" apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.schoolwidget"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.schoolwidget"; minSdk = 26; targetSdk = 34; versionCode = 2; versionName = "2.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.12.0")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.android.material:material:1.11.0")
+              implementation("com.google.code.gson:gson:2.10.1")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:allowBackup="true" android:icon="@drawable/ic_launcher" android:label="@string/app_name" android:supportsRtl="true" android:theme="@style/Theme.SchoolWidget">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+                  <receiver android:name=".ScheduleWidgetProvider" android:exported="true">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info"/>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/schoolwidget/MainActivity.kt
+          package com.example.schoolwidget
+          import android.content.*
+          import android.graphics.*
+          import android.os.*
+          import android.util.*
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import com.google.gson.*
+          import com.google.gson.reflect.TypeToken
+          import org.json.*
+          import java.io.*
+          import java.net.*
+          import java.util.*
+
+          data class Lesson(val number: Int, val subject: String, val room: String, val startTime: String, val endTime: String)
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var resultText: TextView
+              private lateinit var daySpinner: Spinner
+              private lateinit var apiKeyInput: EditText
+              private val days = arrayOf("Понедельник","Вторник","Среда","Четверг","Пятница","Суббота","Воскресенье")
+
+              private val getContent = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                  uri?.let {
+                      val day = days[daySpinner.selectedItemPosition]
+                      val key = apiKeyInput.text.toString().trim()
+                      if (key.isEmpty()) { resultText.text = "Вставь ключ Gemini!"; return@registerForActivityResult }
+                      getSharedPreferences("schedule_prefs", MODE_PRIVATE).edit().putString("gemini_key", key).apply()
+                      resultText.text = "Думаю над расписанием на $day..."
+                      Thread {
+                          try {
+                              val bmp = contentResolver.openInputStream(it)?.use { s -> BitmapFactory.decodeStream(s) }
+                              if (bmp == null) { runOnUiThread { resultText.text = "Нет картинки" }; return@Thread }
+                              val list = askGemini(bmp, day, key)
+                              runOnUiThread {
+                                  val sb = StringBuilder("Сохранено ($day):\n\n")
+                                  list.forEach { l -> sb.append("${l.number}. ${l.subject} (${l.room}) ${l.startTime}-${l.endTime}\n") }
+                                  resultText.text = if (list.isEmpty()) "Уроков не найдено" else sb.toString()
+                                  if (list.isNotEmpty()) { saveMap(mapOf(day to list)); ScheduleWidgetProvider.updateAllWidgets(this) }
+                              }
+                          } catch (e: Exception) { runOnUiThread { resultText.text = "Ошибка: ${e.message}" } }
+                      }.start()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  resultText = findViewById(R.id.resultText)
+                  daySpinner = findViewById(R.id.daySpinner)
+                  apiKeyInput = findViewById(R.id.apiKeyInput)
+                  apiKeyInput.setText(getSharedPreferences("schedule_prefs", MODE_PRIVATE).getString("gemini_key", "") ?: "")
+                  daySpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, days)
+                  val idx = Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - 2
+                  daySpinner.setSelection(if (idx in 0..6) idx else 0)
+                  findViewById<Button>(R.id.btnSelectImage).setOnClickListener { getContent.launch("image/*") }
+              }
+
+              private fun askGemini(bmp: Bitmap, day: String, key: String): List<Lesson> {
+                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$key")
+                  val prompt = "На скриншоте дневник с расписанием на $day. Извлеки ТОЛЬКО уроки этого дня. Игнорируй вкладки других дней, домашки, оценки, 'Нет урока', меню. Верни СТРОГО JSON: {\"lessons\":[{\"number\":1,\"subject\":\"Информатика\",\"room\":\"101А\",\"startTime\":\"08:30\",\"endTime\":\"09:10\"}]}"
+                  val out = ByteArrayOutputStream()
+                  bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                  val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                  val req = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().apply {
+                      put(JSONObject().put("text", prompt))
+                      put(JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg").put("data", b64)))
+                  }))).toString()
+                  val conn = (url.openConnection() as HttpURLConnection).apply {
+                      requestMethod = "POST"; doOutput = true; setRequestProperty("Content-Type", "application/json"); connectTimeout = 30000; readTimeout = 30000
+                  }
+                  OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(req); it.flush() }
+                  val code = conn.responseCode
+                  val resp = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                  if (code !in 200..299) throw Exception("HTTP $code: $resp")
+                  val txt = JSONObject(resp).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                  val s = txt.indexOf("{"); val e = txt.lastIndexOf("}")
+                  val clean = if (s >= 0 && e > s) txt.substring(s, e + 1) else txt
+                  val arr = JSONObject(clean).getJSONArray("lessons")
+                  val res = mutableListOf<Lesson>()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      res.add(Lesson(o.optInt("number", i + 1), o.optString("subject", "Урок"), o.optString("room", "-").ifEmpty { "-" }, o.optString("startTime", ""), o.optString("endTime", "")))
+                  }
+                  return res.sortedBy { it.number }
+              }
+
+              private fun saveMap(newMap: Map<String, List<Lesson>>) {
+                  val prefs = getSharedPreferences("schedule_prefs", Context.MODE_PRIVATE)
+                  val type = object : TypeToken<MutableMap<String, List<Lesson>>>() {}.type
+                  val old: MutableMap<String, List<Lesson>> = try { Gson().fromJson(prefs.getString("schedule_json", "{}"), type) ?: mutableMapOf() } catch (e: Exception) { mutableMapOf() }
+                  old.putAll(newMap)
+                  prefs.edit().putString("schedule_json", Gson().toJson(old)).apply()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/schoolwidget/ScheduleWidgetProvider.kt
+          package com.example.schoolwidget
+          import android.app.*
+          import android.appwidget.*
+          import android.content.*
+          import android.os.*
+          import android.view.View
+          import android.widget.RemoteViews
+          import com.google.gson.Gson
+          import com.google.gson.reflect.TypeToken
+          import java.util.Calendar
+
+          class ScheduleWidgetProvider : AppWidgetProvider() {
+              override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) { updateAllWidgets(context) }
+              override fun onReceive(context: Context, intent: Intent) {
+                  super.onReceive(context, intent)
+                  if (intent.action == ACTION_REFRESH || intent.action == Intent.ACTION_DATE_CHANGED || intent.action == Intent.ACTION_TIME_CHANGED || intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE) updateAllWidgets(context)
+              }
+              companion object {
+                  private const val ACTION_REFRESH = "com.example.schoolwidget.ACTION_REFRESH"
+                  fun updateAllWidgets(context: Context) {
+                      val manager = AppWidgetManager.getInstance(context)
+                      val ids = manager.getAppWidgetIds(ComponentName(context, ScheduleWidgetProvider::class.java))
+                      if (ids.isEmpty()) return
+                      val prefs = context.getSharedPreferences("schedule_prefs", Context.MODE_PRIVATE)
+                      val type = object : TypeToken<Map<String, List<Lesson>>>() {}.type
+                      val schedule: Map<String, List<Lesson>> = try { Gson().fromJson(prefs.getString("schedule_json", "{}"), type) ?: emptyMap() } catch (e: Exception) { emptyMap() }
+                      val cal = Calendar.getInstance()
+                      val days = arrayOf("Воскресенье","Понедельник","Вторник","Среда","Четверг","Пятница","Суббота")
+                      val today = days[cal.get(Calendar.DAY_OF_WEEK) - 1]
+                      val lessons = schedule[today] ?: emptyList()
+                      val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+                      val nowSec = cal.get(Calendar.SECOND)
+                      fun toMin(t: String): Int { val p = t.split(":"); if (p.size < 2) return -1; return (p[0].toIntOrNull() ?: return -1) * 60 + (p[1].toIntOrNull() ?: return -1) }
+                      var cur: Lesson? = null; var nxt: Lesson? = null; var remMin = -1; var nextEv: Int? = null
+                      for (l in lessons) {
+                          val s = toMin(l.startTime); val e = toMin(l.endTime)
+                          if (s >= 0 && e >= 0) {
+                              if (nowMin in s..e) { cur = l; remMin = e - nowMin; nextEv = e; break }
+                              else if (nowMin < s && nxt == null) { nxt = l; remMin = s - nowMin; nextEv = s }
+                          }
+                      }
+                      val title: String; val subj: String; val room: String; val remTxt: String; var chrono: Long? = null
+                      if (cur != null) {
+                          title = "УРОК ${cur.number} • $today"; subj = cur.subject; room = "каб. ${cur.room}"; remTxt = "До звонка: $remMin мин"
+                          val ms = (remMin * 60L - nowSec) * 1000L; chrono = SystemClock.elapsedRealtime() + ms.coerceAtLeast(1000L)
+                      } else if (nxt != null) {
+                          title = "СКОРО • $today"; subj = nxt.subject; room = "каб. ${nxt.room}"; remTxt = "Начало в ${nxt.startTime}"
+                          val ms = (remMin * 60L - nowSec) * 1000L; chrono = SystemClock.elapsedRealtime() + ms.coerceAtLeast(1000L)
+                      } else if (lessons.isNotEmpty()) {
+                          title = today; subj = "Уроки закончились"; room = ""; remTxt = "Хорошего дня!"
+                      } else {
+                          title = today; subj = "Нет расписания"; room = ""; remTxt = "Загрузи фото в SchoolWidget"
+                      }
+                      val sb = StringBuilder()
+                      for (l in lessons) { sb.append(if (l == cur) "> " else "").append(l.number).append(". ").append(l.subject).append(" (").append(l.room).append(")\n") }
+                      for (id in ids) {
+                          val v = RemoteViews(context.packageName, R.layout.widget_layout)
+                          v.setTextViewText(R.id.widget_title, title); v.setTextViewText(R.id.widget_subject, subj); v.setTextViewText(R.id.widget_room, room); v.setTextViewText(R.id.widget_remaining, remTxt); v.setTextViewText(R.id.widget_list, sb.toString())
+                          if (chrono != null) {
+                              v.setViewVisibility(R.id.widget_chronometer, View.VISIBLE)
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) v.setChronometerCountDown(R.id.widget_chronometer, true)
+                              v.setChronometer(R.id.widget_chronometer, chrono, "До звонка: %s", true)
+                          } else v.setViewVisibility(R.id.widget_chronometer, View.GONE)
+                          manager.updateAppWidget(id, v)
+                      }
+                      if (nextEv != null) {
+                          val target = Calendar.getInstance().apply {
+                              set(Calendar.HOUR_OF_DAY, nextEv / 60); set(Calendar.MINUTE, nextEv % 60); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                              if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                          }
+                          val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                          val pi = PendingIntent.getBroadcast(context, 1, Intent(context, ScheduleWidgetProvider::class.java).setAction(ACTION_REFRESH), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target.timeInMillis, pi)
+                          else am.set(AlarmManager.RTC_WAKEUP, target.timeInMillis, pi)
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="14dp">
+              <EditText android:id="@+id/apiKeyInput" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Ключ Gemini API" android:textSize="13sp"/>
+              <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="День недели:" android:textSize="13sp"/>
+              <Spinner android:id="@+id/daySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="8dp"/>
+              <Button android:id="@+id/btnSelectImage" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Выбрать фото расписания"/>
+              <ScrollView android:layout_width="match_parent" android:layout_height="match_parent" android:layout_marginTop="8dp">
+                  <TextView android:id="@+id/resultText" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Вставь ключ и выбери фото..." android:textSize="14sp"/>
+              </ScrollView>
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/layout/widget_layout.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="horizontal" android:padding="14dp" android:background="@drawable/widget_background">
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1.15" android:orientation="vertical">
+                  <TextView android:id="@+id/widget_title" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Расписание" android:textColor="#B0B0B0" android:textSize="12sp"/>
+                  <TextView android:id="@+id/widget_subject" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="Загрузка..." android:textColor="@android:color/white" android:textSize="19sp" android:textStyle="bold"/>
+                  <TextView android:id="@+id/widget_room" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="" android:textColor="#CCCCCC" android:textSize="13sp"/>
+                  <Chronometer android:id="@+id/widget_chronometer" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:textColor="#66D9FF" android:textSize="14sp" android:visibility="gone"/>
+                  <TextView android:id="@+id/widget_remaining" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="" android:textColor="#66D9FF" android:textSize="13sp"/>
+              </LinearLayout>
+              <TextView android:id="@+id/widget_list" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_margi
